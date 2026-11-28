@@ -2,7 +2,8 @@
 #
 # GPU version of the Metropolis-Hastings update in ModelA.jl.
 # H[φ] = Σ_x [ 1/2 (∇φ)^2 + m²/2 φ² + λ/4 φ⁴ - h φ ]
-# Nonlinear relaxation rate is used, GammaA = GammaA0 + GammaA2 phi^2
+# Field-dependent relaxation rate Gamma(phi), passed as the keyword
+# argument `Gamma` (see RelaxationRates.jl). Default: Gamma = 1 + 0.2 phi^2.
 #
 # The kernel layout follows src/simulation.jl of github.com/joott/modelA:
 # one CUDA kernel per checkerboard colour, a grid-stride loop over the
@@ -16,6 +17,10 @@
 #   - L must be even.
 #   - Only the Hastings update is provided.
 #
+# Usage:
+#   ModelA_update_hastings(phi, h, dt, L, m2)                          # default Gamma
+#   ModelA_update_hastings(phi, h, dt, L, m2; Gamma = OddGamma(1.0, 0.3))
+#
 # The floating-point type follows the array: pass a CuArray{Float64,3} or
 # a CuArray{Float32,3}. Passing a plain Array runs the same site update on
 # CPU threads.
@@ -23,12 +28,8 @@
 using CUDA
 
 const lambd = 4.0
-const GammaA0 = 1.0
-const GammaA2 = 0.2
 
-@inline function relaxation(phi, a, b)
-    return a + b * phi^2
-end
+include(joinpath(@__DIR__, "RelaxationRates.jl"))
 
 # Periodic neighbours for 1-based indices.
 @inline NNp(n, L) = n % L + 1
@@ -60,17 +61,17 @@ end
     return (2i + j + k + parity) % L + 1, j + 1, k + 1
 end
 
-@inline function hastings_site_update!(phi, x, y, z, L, m2, h, lam, dt, g0, g2)
+@inline function hastings_site_update!(phi, x, y, z, L, m2, h, lam, dt, Gamma)
     T = eltype(phi)
 
     @inbounds phi_old = phi[x, y, z]
-    Gamma_old = relaxation(phi_old, g0, g2)
+    Gamma_old = Gamma(phi_old)
 
     # Box-Muller normal. 1 - rand(T) lies in (0, 1], so the log is finite.
     xi = cos(2 * T(pi) * rand(T)) * sqrt(-2 * log(1 - rand(T)))
 
     phi_trial = phi_old + sqrt(2 * Gamma_old * dt) * xi
-    Gamma_new = relaxation(phi_trial, g0, g2)
+    Gamma_new = Gamma(phi_trial)
 
     dH = delta_H(phi, x, y, z, phi_trial, h, L, m2, lam)
 
@@ -95,24 +96,26 @@ end
 # GPU
 # ----------------------------------------------------------------------
 
-function half_sweep_kernel!(phi, parity, L, m2, h, lam, dt, g0, g2)
+function half_sweep_kernel!(phi, parity, L, m2, h, lam, dt, Gamma)
     index  = (blockIdx().x - 1) * blockDim().x + threadIdx().x - 1
     stride = gridDim().x * blockDim().x
 
     for l in index:stride:(L^3 ÷ 2 - 1)
         x, y, z = checkerboard_site(l, parity, L)
-        hastings_site_update!(phi, x, y, z, L, m2, h, lam, dt, g0, g2)
+        hastings_site_update!(phi, x, y, z, L, m2, h, lam, dt, Gamma)
     end
     return nothing
 end
 
-# Compiled kernel and launch configuration, per array type and L.
-const kernel_cache = Dict{Tuple{DataType,Int},Any}()
+# Compiled kernel and launch configuration, per array type, L and type of
+# Gamma. The type of Gamma must be part of the key: the kernel is compiled
+# for one specific Gamma.
+const kernel_cache = Dict{Tuple{DataType,Int,DataType},Any}()
 
-function get_kernel(phi::CuArray{T,3}, L::Int) where {T}
-    return get!(kernel_cache, (typeof(phi), L)) do
+function get_kernel(phi::CuArray{T,3}, L::Int, Gamma) where {T}
+    return get!(kernel_cache, (typeof(phi), L, typeof(Gamma))) do
         z = zero(T)
-        kernel  = @cuda launch=false half_sweep_kernel!(phi, 0, L, z, z, z, z, z, z)
+        kernel  = @cuda launch=false half_sweep_kernel!(phi, 0, L, z, z, z, z, Gamma)
         n_sites = L^3 ÷ 2
         config  = launch_configuration(kernel.fun)
         threads = min(n_sites, config.threads)
@@ -121,13 +124,15 @@ function get_kernel(phi::CuArray{T,3}, L::Int) where {T}
     end
 end
 
-function ModelA_update_hastings(phi::CuArray{T,3}, h, dt, L::Int, m2) where {T<:AbstractFloat}
+function ModelA_update_hastings(phi::CuArray{T,3}, h, dt, L::Int, m2;
+                                Gamma = default_Gamma) where {T<:AbstractFloat}
 
     check_lattice(phi, L)
-    kernel, threads, blocks = get_kernel(phi, L)
+    G = convert_gamma(T, Gamma)
+    kernel, threads, blocks = get_kernel(phi, L, G)
 
     for parity in 0:1
-        kernel(phi, parity, L, T(m2), T(h), T(lambd), T(dt), T(GammaA0), T(GammaA2);
+        kernel(phi, parity, L, T(m2), T(h), T(lambd), T(dt), G;
                threads = threads, blocks = blocks)
     end
 
@@ -138,16 +143,17 @@ end
 # CPU (same site update, threaded over one colour at a time)
 # ----------------------------------------------------------------------
 
-function ModelA_update_hastings(phi::Array{T,3}, h, dt, L::Int, m2) where {T<:AbstractFloat}
+function ModelA_update_hastings(phi::Array{T,3}, h, dt, L::Int, m2;
+                                Gamma = default_Gamma) where {T<:AbstractFloat}
 
     check_lattice(phi, L)
     m2_T, h_T, lam, dt_T = T(m2), T(h), T(lambd), T(dt)
-    g0, g2 = T(GammaA0), T(GammaA2)
+    G = convert_gamma(T, Gamma)
 
     for parity in 0:1
         Threads.@threads for l in 0:(L^3 ÷ 2 - 1)
             x, y, z = checkerboard_site(l, parity, L)
-            hastings_site_update!(phi, x, y, z, L, m2_T, h_T, lam, dt_T, g0, g2)
+            hastings_site_update!(phi, x, y, z, L, m2_T, h_T, lam, dt_T, G)
         end
     end
 
