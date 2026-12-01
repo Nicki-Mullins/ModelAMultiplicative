@@ -24,7 +24,14 @@
 #   - a consistency check: each simulation reweighted on its own to its
 #     neighbours' m2, compared with what the neighbours measured.
 # Plot: BinderReweight.png (reweighted curves with error bands, direct
-# points with error bars).
+# points with error bars). plot_m2_range limits the m2 range shown in the
+# plot only; all data are used for the reweighting, crossings and checks.
+#
+# combine_dt = true pools runs with different dt for the same (L, Gamma2):
+# the Hastings update samples exp(-H) exactly at any dt, so they sample the
+# same distribution, and runs at the same m2 are treated as one simulation.
+# Each L is reweighted over its own simulated m2 range (the curve is not
+# drawn outside it), and crossings are found where both curves exist.
 #
 # Runs on the CPU; no GPU needed.
 # Run from the tests/ folder with: julia BinderReweight.jl
@@ -38,12 +45,22 @@ using Statistics
 # ----------------------------------------------------------------------
 
 const csv_file  = "BinderCumulant_v2.csv"
-const plot_file = "BinderReweight.png"
+const plot_file = "BinderReweight_v2.png"
 
 const n_blocks = 20         # jackknife blocks per chain
 const n_grid   = 201        # m2 points along each reweighted curve
 const tol      = 1e-10      # convergence of the f_k
 const max_iter = 100_000
+
+# m2 range shown in the plot, e.g. (-2.2905, -2.2855); nothing shows the
+# whole reweighted range. Only the plot is affected.
+const plot_m2_range = (-2.300, -2.275)
+
+const combine_dt = true     # pool runs with different dt (see above)
+
+# Direct (unreweighted) points drawn in the plot: :all, :none, or a list of
+# m2 values (points at other simulated m2 are still used, just not drawn).
+const direct_m2 = [-2.300, -2.295, -2.290, -2.285, -2.280, -2.275]
 
 const m2_c    = -2.28587               # constant-Gamma critical point
 const U_ising = 1 - 1.6036 / 3         # 3D Ising U*, for reference
@@ -78,7 +95,7 @@ function read_groups(file::String)
         end
         f = split(line, ',')
         gkey = (parse(Int, f[col["L"]]), parse(Float64, f[col["Gamma2"]]),
-                parse(Float64, f[col["dt"]]))
+                combine_dt ? NaN : parse(Float64, f[col["dt"]]))
         ckey = (String(f[col["run_id"]]), parse(Float64, f[col["m2"]]))
         chains = get!(raw, gkey, Dict{Tuple{String,Float64},Vector{Tuple{Int,Float64,Float64}}}())
         push!(get!(chains, ckey, Tuple{Int,Float64,Float64}[]),
@@ -167,27 +184,34 @@ binder(M) = 1 - mean(x -> x^4, M) / (3 * mean(abs2, M)^2)
 jackknife_error(samples) =
     sqrt((length(samples) - 1) / length(samples) * sum(abs2, samples .- mean(samples)))
 
-# Reweighted curves on the grid for the full data (index 1) and each
-# jackknife sample (index 1 + g).
+# Reweighted curves on the grid for the full data and each jackknife sample.
+# Grid points outside this group's simulated m2 range are NaN.
 function curves(g::Group, grid::Vector{Float64})
     R = length(g.m2s)
     all_idx = collect(eachindex(g.S))
     f, logD, iters = solve(g, all_idx, zeros(R))
+    inside = [g.m2s[1] - 1e-12 <= m2 <= g.m2s[end] + 1e-12 for m2 in grid]
 
-    full = [reweighted_U(g, all_idx, logD, m2) for m2 in grid]
-    U_full    = first.(full)
-    neff_min  = minimum(last.(full))
+    U_full = fill(NaN, length(grid))
+    neffs  = Float64[]
+    for j in findall(inside)
+        U, n = reweighted_U(g, all_idx, logD, grid[j])
+        U_full[j] = U; push!(neffs, n)
+    end
+    neff_min  = minimum(neffs)
     at_points = [reweighted_U(g, all_idx, logD, m2)[1] for m2 in g.m2s]
 
-    U_jk  = zeros(n_blocks, length(grid))
+    U_jk  = fill(NaN, n_blocks, length(grid))
     at_jk = zeros(n_blocks, R)
     for b in 1:n_blocks
         idx = findall(!=(b), g.blk)
         _, logD_b, _ = solve(g, idx, f)
-        U_jk[b, :]  = [reweighted_U(g, idx, logD_b, m2)[1] for m2 in grid]
+        for j in findall(inside)
+            U_jk[b, j] = reweighted_U(g, idx, logD_b, grid[j])[1]
+        end
         at_jk[b, :] = [reweighted_U(g, idx, logD_b, m2)[1] for m2 in g.m2s]
     end
-    U_err  = [jackknife_error(U_jk[:, j]) for j in eachindex(grid)]
+    U_err  = [inside[j] ? jackknife_error(U_jk[:, j]) : NaN for j in eachindex(grid)]
     at_err = [jackknife_error(at_jk[:, k]) for k in 1:R]
 
     return (U = U_full, U_err = U_err, U_jk = U_jk, at_points = at_points,
@@ -247,9 +271,12 @@ function main()
     groups = read_groups(csv_file)
     isempty(groups) && error("no data in $csv_file")
 
-    m2_lo = maximum(minimum(g.m2s) for g in groups)
-    m2_hi = minimum(maximum(g.m2s) for g in groups)
+    # One grid over the union of all simulated ranges; each L is evaluated
+    # only inside its own range.
+    m2_lo = minimum(minimum(g.m2s) for g in groups)
+    m2_hi = maximum(maximum(g.m2s) for g in groups)
     grid  = collect(range(m2_lo, m2_hi; length = n_grid))
+    dtlabel(g) = isnan(g.dt) ? "all dt" : @sprintf("dt = %g", g.dt)
 
     @printf("Reweighting %s: m2 from %.5f to %.5f, %d jackknife blocks per chain\n",
             csv_file, m2_lo, m2_hi, n_blocks)
@@ -260,8 +287,8 @@ function main()
         t = @elapsed res[ig] = curves(g, grid)
         dir[ig] = direct(g)
         r = res[ig]
-        @printf("\nL = %d, Gamma2 = %g, dt = %g: %d samples at %d values of m2, f_k converged in %d iterations, %.1f s\n",
-                g.L, g.Gamma2, g.dt, length(g.S), length(g.m2s), r.iters, t)
+        @printf("\nL = %d, Gamma2 = %g, %s: %d samples at %d values of m2 (%.5f to %.5f), f_k converged in %d iterations, %.1f s\n",
+                g.L, g.Gamma2, dtlabel(g), length(g.S), length(g.m2s), g.m2s[1], g.m2s[end], r.iters, t)
         @printf("  smallest effective sample size along the curve: %.0f\n", r.neff_min)
         @printf("  %10s %20s %20s\n", "m2", "U direct", "U reweighted")
         for k in eachindex(g.m2s)
@@ -275,7 +302,7 @@ function main()
     @printf("  %8s %8s %20s %18s\n", "Gamma2", "L pair", "m2", "U")
     for a in eachindex(groups), b in a+1:length(groups)
         ga, gb = groups[a], groups[b]
-        (ga.Gamma2 == gb.Gamma2 && ga.dt == gb.dt) || continue
+        (ga.Gamma2 == gb.Gamma2 && isequal(ga.dt, gb.dt)) || continue
         ra, rb = res[a], res[b]
         x, nroots = crossing(grid, ra.U .- rb.U, m2_c)
         if isnan(x)
@@ -313,22 +340,35 @@ function main()
             sqrt(mean(abs2, zs)), length(zs), count(z -> abs(z) > 2, zs))
     println("  (neighbouring comparisons share data, so these z are not independent)")
 
-    # Plot
+    # Plot. Only points inside plot_m2_range are drawn, so the y axis is
+    # scaled to the data that is shown.
+    inr(x) = plot_m2_range === nothing || (plot_m2_range[1] <= x <= plot_m2_range[2])
+    gsel = inr.(grid)
+    any(gsel) || error("plot_m2_range $(plot_m2_range) does not overlap the reweighted range " *
+                       @sprintf("%.5f to %.5f", m2_lo, m2_hi))
+    show_direct(m2) = direct_m2 === :all ? true : direct_m2 === :none ? false :
+                      any(x -> isapprox(x, m2; atol = 1e-7), direct_m2)
     colors = palette(:tab10)
-    p = plot(; xlabel = "m2", ylabel = "U = 1 - <M^4> / (3 <M^2>^2)",
-             title = "Binder cumulant, multi-histogram reweighting", legend = :outerright,
-             size = (900, 550), margin = 5Plots.mm)
+    p = plot(; xlabel = "m2", ylabel = "U_L",
+             title = "Binder cumulant, multi-histogram reweighting", legend = :topright,
+             legendfontsize = 8, size = (800, 550), margin = 5Plots.mm)
     for (ig, g) in enumerate(groups)
         r = res[ig]
         c = colors[mod1(ig, length(colors))]
-        plot!(p, grid, r.U; ribbon = r.U_err, color = c, fillalpha = 0.25,
-              label = @sprintf("L = %d, Gamma2 = %g (reweighted)", g.L, g.Gamma2))
-        scatter!(p, g.m2s, dir[ig][1]; yerror = dir[ig][2], color = c, markersize = 3,
-                 label = @sprintf("L = %d direct", g.L))
+        sel = gsel .& isfinite.(r.U)
+        lab = length(unique(x.Gamma2 for x in groups)) > 1 ?
+              @sprintf("L = %d, Gamma2 = %g", g.L, g.Gamma2) : "L = $(g.L)"
+        isnan(g.dt) || (lab *= @sprintf(", dt = %g", g.dt))
+        plot!(p, grid[sel], r.U[sel]; ribbon = r.U_err[sel], color = c, fillalpha = 0.25,
+              linewidth = 1.5, label = lab)
+        psel = inr.(g.m2s) .& show_direct.(g.m2s)
+        any(psel) && scatter!(p, g.m2s[psel], dir[ig][1][psel]; yerror = dir[ig][2][psel],
+                              color = c, markerstrokecolor = c, markersize = 3, label = "")
     end
     # Reference lines after the data (see BinderCumulant.jl).
-    hline!(p, [U_ising]; color = :gray, linestyle = :dot, label = "3D Ising U*")
-    vline!(p, [m2_c]; color = :gray, linestyle = :dash, label = "m2_c (constant Gamma)")
+    hline!(p, [U_ising]; color = :gray, linestyle = :dot, label = "U* (3D Ising)")
+    inr(m2_c) && vline!(p, [m2_c]; color = :gray, linestyle = :dash, label = "m2_c, arXiv:2204.02433")
+    plot_m2_range === nothing || plot!(p; xlims = plot_m2_range)
     savefig(p, plot_file)
     println("\nPlot saved to $plot_file")
     return nothing

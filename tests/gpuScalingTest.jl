@@ -16,7 +16,7 @@
 #   - threaded CPU (ModelA_update_hastings from src/ModelA_gpu.jl on an Array)
 #   - GPU Float64 and GPU Float32 (ModelA_gpu.jl on a CuArray)
 #
-# GammaA0, GammaA2 and lambd are taken from the source files.
+# The default Gamma and lambd are taken from the source files.
 # If no working GPU is found, the GPU parts are skipped.
 #
 # All results are printed and also written to the single file
@@ -182,8 +182,8 @@ function main()
     else
         say("No working GPU found (CUDA.functional() = false): GPU parts skipped.")
     end
-    say(@sprintf("lambd = %g, GammaA0 = %g, GammaA2 = %g (ModelA_gpu.jl); GammaA2 = %g (ModelA.jl)",
-                 GPUCode.lambd, GPUCode.GammaA0, GPUCode.GammaA2, SerialCode.GammaA2))
+    say("lambd = $(GPUCode.lambd), Gamma = $(GPUCode.default_Gamma) (ModelA_gpu.jl), " *
+        "$(SerialCode.default_Gamma) (ModelA.jl)")
     say()
 
     # ------------------------------------------------------------------

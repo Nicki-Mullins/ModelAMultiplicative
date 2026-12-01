@@ -22,8 +22,8 @@
 # Gamma2 and spacing are stored in the CSV, so runs with different values
 # can share the file.
 #
-# Gamma0, Gamma2, h and dt are set below and passed to the kernel directly,
-# so the GammaA0/GammaA2 constants in ModelA_gpu.jl are not used here.
+# Gamma0, Gamma2, h and dt are set below; Gamma is passed to the update as
+# QuadraticGamma(Gamma0, Gamma2).
 #
 # Run from the tests/ folder with: julia BinderCumulant.jl
 
@@ -42,21 +42,21 @@ end
 # ----------------------------------------------------------------------
 
 const FloatType = Float32
-const L_values  = [16, 20, 24]
-const m2_values = [-2.30, -2.295, -2.29, -2.285, -2.28, -2.275]
-const Gamma2    = 0.2
+const L_values  = [16, 20, 24, 32]
+const m2_values = [-2.2905, -2.2895, -2.2885, -2.2875, -2.2865, -2.2855]
+const Gamma2    = 0.0
 const Gamma0    = 1.0
 const h         = 0.0
-const dt        = 0.02
+const dt        = 0.4
 
 const n_therm  = 50_000    # thermalization sweeps (t = n_therm * dt)
-const n_meas   = 5_000     # samples per (L, m2)
-const spacing  = 1_000     # sweeps between samples (t = spacing * dt)
+const n_meas   = 20_000    # samples per (L, m2)
+const spacing  = 500       # sweeps between samples (t = spacing * dt)
 const n_blocks = 10        # jackknife blocks per chain
 
 const csv_file      = "BinderCumulant_v2.csv"
 const old_csv_files = ""
-const plot_file     = "BinderCumulant_v2.png"
+const plot_file     = "BinderCumulant_constant.png"
 const csv_header    = "run_id,L,m2,Gamma0,Gamma2,dt,spacing,precision,sample,M,phi2"
 
 # 3D Ising value of U at the critical point, from <M^4>/<M^2>^2 = 1.6036.
@@ -68,16 +68,9 @@ const U_ising = 1 - 1.6036 / 3
 # Simulation
 # ----------------------------------------------------------------------
 
-# One sweep (both checkerboard colours) with the kernel from ModelA_gpu.jl,
-# taking Gamma0 and Gamma2 as arguments.
-function sweep!(phi::CuArray{T,3}, L::Int, m2, g2) where {T}
-    kernel, threads, blocks = GPUCode.get_kernel(phi, L)
-    for parity in 0:1
-        kernel(phi, parity, L, T(m2), T(h), T(GPUCode.lambd), T(dt), T(Gamma0), T(g2);
-               threads = threads, blocks = blocks)
-    end
-    return phi
-end
+# One sweep (both checkerboard colours) with Gamma = Gamma0 + g2 phi^2.
+sweep!(phi, L::Int, m2, g2) =
+    GPUCode.ModelA_update_hastings(phi, h, dt, L, m2; Gamma = GPUCode.QuadraticGamma(Gamma0, g2))
 
 # Site averages accumulated in Float64.
 magnetization(phi, L) = mapreduce(Float64, +, phi) / L^3
